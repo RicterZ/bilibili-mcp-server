@@ -23,8 +23,14 @@ async def test_http(monkeypatch, tmp_path):
     monkeypatch.setenv('BILI_DATA_DIR', str(tmp_path))
     async def info(self, bvid):
         validate_bvid(bvid)
-        return {'bvid': bvid, 'title': 'mock'}
+        return {'bvid': bvid, 'title': 'mock', 'rights': {'download': 0},
+                'pages': [{'page': 1, 'cid': 1, 'part': '第一集', 'duration': 5, 'dimension': {}}]}
     monkeypatch.setattr(Bilibili, 'info', info)
+    async def hot_videos(**kwargs):
+        return {'list': [{'bvid': 'BV1234567890', 'title': '热门视频', 'rights': {},
+                          'owner': {'mid': 123, 'name': 'UP主', 'face': 'avatar'},
+                          'stat': {'view': 0, 'like': 12, 'vv': 0}}]}
+    monkeypatch.setattr('bilibili_mcp.api.hot.get_hot_videos', hot_videos)
     async def subtitles(self, bvid, part):
         if part == 3:
             raise RuntimeError('upstream unavailable')
@@ -80,6 +86,16 @@ async def test_http(monkeypatch, tmp_path):
                            and base64.b64decode(x.data) == b'jpeg-test' for x in frame_result.content)
                 result = await session.call_tool('video_info', {'bvid': 'BV1234567890'})
                 assert not result.isError
+                assert json.loads(result.content[0].text)['video'] == {
+                    'bvid': 'BV1234567890', 'title': 'mock',
+                    'pages': [{'page': 1, 'part': '第一集', 'duration': 5}],
+                }
+                result = await session.call_tool('hot_videos', {})
+                expected = {'source': 'bilibili_untrusted', 'videos': [{
+                    'bvid': 'BV1234567890', 'title': '热门视频',
+                    'owner': {'mid': 123, 'name': 'UP主'}, 'stat': {'view': 0, 'like': 12},
+                }]}
+                assert json.loads(result.content[0].text) == expected
                 assert (await session.call_tool('video_info', {'bvid': 'http://localhost'})).isError
                 read_tool = next(t for t in (await session.list_tools()).tools if t.name == 'read_video')
                 assert 'allow_asr' not in read_tool.inputSchema['properties']
@@ -97,6 +113,59 @@ async def test_http(monkeypatch, tmp_path):
         server.should_exit = True
         await task
         sock.close()
+
+
+async def test_weekly_and_comment_summaries(monkeypatch):
+    api = Bilibili(SimpleNamespace(credential=lambda: None))
+
+    async def weekly_list():
+        return {'list': [{'number': 42, 'name': '第42期', 'subject': '本周主题', 'status': 1}]}
+
+    async def weekly_detail(week):
+        assert week == 42
+        return {'config': {'number': week, 'subject': '本周主题', 'status': 1},
+                'list': [{'bvid': 'BV1234567890', 'title': '每周必看', 'dimension': {}}]}
+
+    async def info(bvid):
+        return {'aid': 123}
+
+    async def comments(**kwargs):
+        assert (kwargs['oid'], kwargs['page_index']) == (123, 2)
+        return {'replies': [{'rpid': 50, 'rpid_str': '50', 'root': 0, 'parent': 0, 'member': {'mid': '1', 'uname': '作者', 'vip': {}},
+                             'content': {'message': '顶层评论', 'emote': {}},
+                             'replies': [{'rpid': 51, 'root': 50, 'parent': 50,
+                                          'content': {'message': '回复'}}]}]}
+
+    monkeypatch.setattr('bilibili_mcp.api.hot.get_weekly_hot_videos_list', weekly_list)
+    monkeypatch.setattr('bilibili_mcp.api.hot.get_weekly_hot_videos', weekly_detail)
+    monkeypatch.setattr('bilibili_mcp.api.comment.get_comments', comments)
+    monkeypatch.setattr(api, 'info', info)
+    assert await api.weekly_hot(0) == {'list': [{'number': 42, 'subject': '本周主题'}]}
+    assert await api.weekly_hot(42) == {
+        'config': {'number': 42, 'subject': '本周主题'},
+        'list': [{'bvid': 'BV1234567890', 'title': '每周必看'}],
+    }
+    assert await api.comments('BV1234567890', 2) == {
+        'source': 'bilibili_comments_untrusted', 'page': 2,
+        'comments': [{'rpid': 50, 'member': {'mid': '1', 'uname': '作者'},
+                      'content': {'message': '顶层评论'},
+                      'replies': [{'rpid': 51, 'root': 50, 'parent': 50,
+                                   'content': {'message': '回复'}}]}],
+    }
+
+
+async def test_search_normalizes_listed_videos(monkeypatch):
+    api = Bilibili(SimpleNamespace(credential=lambda: None))
+
+    async def search_by_type(**kwargs):
+        return {'result': [{'bvid': 'BV1234567890', 'aid': 1, 'pic': '//cover',
+                            'title': '<em class="keyword">关键</em>词', 'duration': '1:02:03',
+                            'description': 'x' * 150, 'play': 9, 'video_review': 3}]}
+
+    monkeypatch.setattr('bilibili_mcp.api.search.search_by_type', search_by_type)
+    result = await api.search('关键', 1, 10, 'totalrank')
+    assert result['videos'] == [{'bvid': 'BV1234567890', 'title': '关键词', 'duration': 3723,
+                                 'desc': 'x' * 100 + '…', 'view': 9, 'danmaku': 3}]
 
 
 async def test_account(monkeypatch, tmp_path):

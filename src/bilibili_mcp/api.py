@@ -7,6 +7,65 @@ from bilibili_api import video, search, comment
 from bilibili_api import favorite_list, hot, rank, user
 
 
+def fields(data, *keys):
+    return {key: data[key] for key in keys if key in data}
+
+
+def renamed(data, mapping):
+    return {new: data[old] for old, new in mapping.items() if old in data}
+
+
+def short(text, limit=100):
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+def seconds(value):
+    if isinstance(value, str):
+        total = 0
+        for piece in value.split(':'):
+            total = total * 60 + int(piece or 0)
+        return total
+    return value
+
+
+def plain(text):
+    return re.sub(r'<[^>]+>', '', text)
+
+
+def video_summary(data, full_desc=False):
+    result = fields(data, 'bvid', 'title', 'duration', 'pubdate')
+    if 'desc' in data:
+        result['desc'] = data['desc'] if full_desc else short(data['desc'])
+    if owner := data.get('owner'):
+        result['owner'] = fields(owner, 'mid', 'name')
+    if stat := data.get('stat'):
+        result['stat'] = fields(stat, 'view', 'like', 'reply', 'danmaku', 'favorite')
+    return result
+
+
+def listed_video(data, mapping):
+    result = renamed(data, mapping)
+    if 'title' in result:
+        result['title'] = plain(result['title'])
+    if 'duration' in result:
+        result['duration'] = seconds(result['duration'])
+    if 'desc' in result:
+        result['desc'] = short(result['desc'])
+    return result
+
+
+def comment_summary(data):
+    result = fields(data, 'rpid', 'ctime', 'like', 'rcount')
+    result.update({key: data[key] for key in ('root', 'parent') if data.get(key)})
+    if member := data.get('member'):
+        result['member'] = fields(member, 'mid', 'uname')
+    if content := data.get('content'):
+        result['content'] = fields(content, 'message')
+    if replies := data.get('replies'):
+        result['replies'] = [comment_summary(reply) for reply in replies]
+    return result
+
+
 def validate_bvid(bvid):
     if not re.fullmatch(r'BV[0-9A-Za-z]{10}', bvid):
         raise ValueError('Expected a BV identifier, not a URL')
@@ -29,6 +88,15 @@ class Bilibili:
     async def info(self, bvid):
         return await self.video(bvid).get_info()
 
+    async def video_info(self, bvid):
+        data = await self.info(bvid)
+        result = video_summary(data, full_desc=True)
+        result.update(fields(data, 'tname'))
+        if 'pages' in data:
+            result['pages'] = [fields(part, 'page', 'part', 'duration')
+                               for part in data['pages'] or []]
+        return result
+
     async def search(self, keyword, page, page_size, order):
         bounded(len(keyword.strip()), 1, 200)
         bounded(page, 1, 100)
@@ -39,8 +107,13 @@ class Bilibili:
             raise ValueError('Unsupported order')
         result = await search.search_by_type(keyword=keyword, search_type=search.SearchObjectType.VIDEO,
                                             page=page, order_type=orders[order])
+        videos = (result.get('result') or [])[:page_size]
         return {'source': 'bilibili_search_untrusted', 'page': page,
-                'videos': (result.get('result') or [])[:page_size]}
+                'videos': [listed_video(item, {'bvid': 'bvid', 'title': 'title', 'duration': 'duration',
+                                               'pubdate': 'pubdate', 'description': 'desc',
+                                               'author': 'author', 'mid': 'mid', 'play': 'view',
+                                               'video_review': 'danmaku'})
+                           for item in videos]}
 
     async def comments(self, bvid, page):
         bounded(page, 1, 100)
@@ -48,7 +121,7 @@ class Bilibili:
         data = await comment.get_comments(oid=info['aid'], type_=comment.CommentResourceType.VIDEO,
                                           page_index=page, credential=self.account.credential())
         return {'source': 'bilibili_comments_untrusted', 'page': page,
-                'comments': (data.get('replies') or [])[:20]}
+                'comments': [comment_summary(item) for item in (data.get('replies') or [])[:20]]}
 
     async def post_comment(self, bvid, text):
         bounded(len(text.strip()), 1, 1000)
@@ -68,7 +141,7 @@ class Bilibili:
         u = user.User(uid=uid, credential=self.account.credential())
         info = await u.get_user_info()
         return {'uid': uid, 'name': info.get('name', ''), 'sign': info.get('sign', ''),
-                'level': info.get('level', 0), 'face': info.get('face', ''),
+                'level': info.get('level', 0),
                 'fans': info.get('follower', 0), 'following': info.get('following', 0)}
 
     async def user_videos(self, uid, page, page_size, order, keyword):
@@ -82,7 +155,11 @@ class Bilibili:
         result = await user.User(uid=uid, credential=self.account.credential()).get_videos(
             pn=page, ps=page_size, order=orders[order], keyword=keyword)
         return {'uid': uid, 'page': page, 'total': result.get('page', {}).get('count', 0),
-                'videos': result.get('list', {}).get('vlist', [])}
+                'videos': [listed_video(item, {'bvid': 'bvid', 'title': 'title', 'length': 'duration',
+                                               'created': 'pubdate', 'description': 'desc',
+                                               'play': 'view', 'comment': 'reply',
+                                               'video_review': 'danmaku'})
+                           for item in (result.get('list', {}).get('vlist') or [])]}
 
     async def favorite_folders(self, uid=0):
         cred = self.account.credential()
@@ -91,7 +168,8 @@ class Bilibili:
         uid = uid or int(cred.dedeuserid)
         bounded(uid, 1, 2**63 - 1)
         result = await favorite_list.get_video_favorite_list(uid=uid, credential=cred)
-        return {'uid': uid, 'folders': result.get('list') or []}
+        return {'uid': uid, 'folders': [fields(item, 'id', 'title', 'media_count')
+                                       for item in result.get('list') or []]}
 
     async def favorite_content(self, media_id, page, keyword):
         bounded(media_id, 1, 2**63 - 1)
@@ -100,19 +178,34 @@ class Bilibili:
             media_id=media_id, page=page, keyword=keyword or None,
             credential=self.account.credential())
         return {'media_id': media_id, 'page': page, 'has_more': result.get('has_more', False),
-                'medias': result.get('medias') or []}
+                'medias': [self.favorite_item(item) for item in result.get('medias') or []]}
+
+    @staticmethod
+    def favorite_item(item):
+        result = renamed(item, {'bvid': 'bvid', 'title': 'title', 'intro': 'desc', 'duration': 'duration',
+                                'pubtime': 'pubdate', 'fav_time': 'fav_time'})
+        if 'desc' in result:
+            result['desc'] = short(result['desc'])
+        if upper := item.get('upper'):
+            result['upper'] = fields(upper, 'mid', 'name')
+        return result
 
     async def hot_videos(self, page, page_size):
         bounded(page, 1, 100)
         bounded(page_size, 1, 50)
         result = await hot.get_hot_videos(pn=page, ps=page_size)
-        return result.get('list') or []
+        return [video_summary(item) for item in result.get('list') or []]
 
     async def weekly_hot(self, week):
         if week <= 0:
-            return await hot.get_weekly_hot_videos_list()
+            result = await hot.get_weekly_hot_videos_list()
+            return {'list': [fields(item, 'number', 'subject')
+                             for item in result.get('list') or []]}
         bounded(week, 1, 10000)
-        return await hot.get_weekly_hot_videos(week=week)
+        result = await hot.get_weekly_hot_videos(week=week)
+        return {'config': fields(result.get('config') or {}, 'number', 'subject'),
+                **fields(result, 'reminder'),
+                'list': [video_summary(item) for item in result.get('list') or []]}
 
     async def ranking(self, category, days):
         categories = {'all': rank.RankType.All, 'original': rank.RankType.Original,
@@ -128,7 +221,7 @@ class Bilibili:
         if category not in categories or days not in day_types:
             raise ValueError('Unsupported rank category or period')
         result = await rank.get_rank(type_=categories[category], day=day_types[days])
-        return result.get('list') or []
+        return [video_summary(item) for item in result.get('list') or []]
 
     async def add_to_favorites(self, bvid, folder_id):
         bounded(folder_id, 1, 2**63 - 1)
